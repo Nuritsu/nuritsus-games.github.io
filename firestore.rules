@@ -1,0 +1,90 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{db}/documents {
+
+    function signed() { return request.auth != null; }
+    function isAdmin() {
+      return signed()
+        && exists(/databases/$(db)/documents/config/admin)
+        && get(/databases/$(db)/documents/config/admin).data.uid == request.auth.uid;
+    }
+    function isDev() {
+      return signed() && (isAdmin()
+        || exists(/databases/$(db)/documents/devs/$(request.auth.uid)));
+    }
+
+    // Der ERSTE, der sich registriert, kann sich hier als Admin eintragen (danach nie wieder).
+    match /config/admin {
+      allow read: if signed();
+      allow create: if signed()
+        && request.resource.data.uid == request.auth.uid
+        && !exists(/databases/$(db)/documents/config/admin);
+      allow update, delete: if false;
+    }
+
+    // Dev-Code: kein Zugriff vom Browser. Nur die Regeln selbst lesen ihn.
+    match /config/devcode {
+      allow read, write: if false;
+    }
+
+    match /devs/{uid} {
+      allow read: if signed() && (request.auth.uid == uid || isAdmin());
+      allow create: if signed() && request.auth.uid == uid
+        && exists(/databases/$(db)/documents/config/devcode)
+        && request.resource.data.code == get(/databases/$(db)/documents/config/devcode).data.code;
+      allow update: if false;
+      allow delete: if isAdmin();
+    }
+
+    match /games/{id} {
+      allow read: if resource.data.status == 'approved'
+        || (signed() && (resource.data.authorUid == request.auth.uid || isAdmin()));
+      allow create: if isDev()
+        && request.resource.data.authorUid == request.auth.uid
+        && request.resource.data.status == 'pending'
+        && request.resource.data.plays == 0
+        && request.resource.data.title is string
+        && request.resource.data.title.size() > 0
+        && request.resource.data.title.size() <= 60
+        && request.resource.data.desc.size() <= 2000
+        && request.resource.data.thumb.size() < 300000;
+      allow update: if isAdmin()
+        || (resource.data.status == 'approved'
+            && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['plays'])
+            && request.resource.data.plays == resource.data.plays + 1);
+      allow delete: if isAdmin() || (signed() && resource.data.authorUid == request.auth.uid);
+
+      match /parts/{p} {
+        allow read: if get(/databases/$(db)/documents/games/$(id)).data.status == 'approved'
+          || (signed() && (get(/databases/$(db)/documents/games/$(id)).data.authorUid == request.auth.uid || isAdmin()));
+        allow create: if signed()
+          && getAfter(/databases/$(db)/documents/games/$(id)).data.authorUid == request.auth.uid;
+        allow update: if false;
+        allow delete: if isAdmin()
+          || (signed() && get(/databases/$(db)/documents/games/$(id)).data.authorUid == request.auth.uid);
+      }
+    }
+
+    // Spielstände in der Cloud: nur der Besitzer
+    match /users/{uid}/saves/{gid} {
+      allow read, write: if signed() && request.auth.uid == uid
+        && (request.method == 'delete' || request.resource.data.data.size() < 900000);
+    }
+
+    // Feedback: jeder darf schreiben, nur Admin darf lesen
+    match /feedback/{id} {
+      allow create: if request.resource.data.text is string
+        && request.resource.data.text.size() > 0
+        && request.resource.data.text.size() <= 2000;
+      allow read, delete: if isAdmin();
+      allow update: if false;
+    }
+
+    // "Wer ist online": kurze Herzschlag-Dokumente
+    match /presence/{sid} {
+      allow read: if true;
+      allow create, update: if request.resource.data.keys().hasOnly(['gameId', 't', 'exp']);
+      allow delete: if true;
+    }
+  }
+}
